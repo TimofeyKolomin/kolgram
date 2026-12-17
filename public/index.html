@@ -889,19 +889,21 @@ window.kolgramShowSystemAlert = async function(title, body, kind) {
           sound: alertKind === 'call' ? 'default' : undefined
         }]
       });
-      return;
     } catch (_) {}
   }
   if (window.kolgramDesktop && typeof window.kolgramDesktop.notify === 'function') {
-    window.kolgramDesktop.notify({ title: safeTitle, body: safeBody, kind: alertKind });
-    return;
+    try {
+      window.kolgramDesktop.notify({ title: safeTitle, body: safeBody, kind: alertKind });
+    } catch (_) {}
   }
   if ('Notification' in window) {
     if (Notification.permission === 'default') {
       try { await Notification.requestPermission(); } catch (_) {}
     }
     if (Notification.permission === 'granted') {
-      new Notification(safeTitle, { body: safeBody });
+      try {
+        new Notification(safeTitle, { body: safeBody, icon: NOTIF_ICON, silent: false });
+      } catch (_) {}
     }
   }
 };
@@ -2456,16 +2458,15 @@ function notify(chat, m) {
   let short;
   if (m.text) short = (ml ? ml + ': ' : '') + (m.text.length > 60 ? m.text.slice(0, 60) + '…' : m.text);
   else short = ml || 'Сообщение';
+  const fullTitle = 'KolGram — ' + chat.title;
+  const fullBody = senderName + ': ' + short;
+  if (window.kolgramShowSystemAlert) {
+    window.kolgramShowSystemAlert(fullTitle, fullBody, 'notification');
+  }
   if (document.hidden) {
-    if ('Notification' in window && Notification.permission === 'granted') {
-      try {
-        const n = new Notification('KolGram — ' + chat.title, { body: senderName + ': ' + short, icon: NOTIF_ICON, tag: chat.id });
-        n.onclick = () => { window.focus(); openChat(chat); n.close(); };
-      } catch (e) {}
-    }
     flashTitle();
   } else if (!activeChat || activeChat.id !== chat.id) {
-    genericToast('KolGram — ' + chat.title, '<b>' + escapeHtml(senderName) + '</b>: ' + escapeHtml(short), () => openChat(chat));
+    genericToast(fullTitle, '<b>' + escapeHtml(senderName) + '</b>: ' + escapeHtml(short), () => openChat(chat));
   }
 }
 
