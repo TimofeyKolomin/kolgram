@@ -556,6 +556,48 @@ body.light #callScreen{background:linear-gradient(180deg,rgba(228,236,248,.97),r
   <div class="audio-hint">Если звук не появился — коснитесь экрана</div>
 </div>
 
+
+<style>
+#incomingCallPopup {
+  display: none;
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 250;
+  width: min(440px, calc(100vw - 24px));
+  padding: 16px 18px;
+  border-radius: 20px;
+  background: var(--glass-strong);
+  backdrop-filter: var(--panel-blur);
+  -webkit-backdrop-filter: var(--panel-blur);
+  border: 1px solid var(--glass-border-2);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, .55);
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  animation: pop .25s ease;
+}
+#incomingCallPopup.show { display: flex; }
+#incomingCallPopup .icp-info { flex: 1; min-width: 0; }
+#incomingCallPopup .icp-title { font-weight: 700; font-size: 15px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#incomingCallPopup .icp-sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+#incomingCallPopup .icp-btns { display: flex; gap: 8px; flex-shrink: 0; }
+#incomingCallPopup .icp-btn { border: none; border-radius: 12px; padding: 9px 14px; font-weight: 600; font-size: 13px; cursor: pointer; color: #fff; }
+#incomingCallPopup .icp-accept { background: #2fae5f; }
+#incomingCallPopup .icp-decline { background: var(--danger); }
+</style>
+<div id="incomingCallPopup">
+  <div class="icp-info">
+    <div class="icp-title" id="icpTitle">Входящий звонок</div>
+    <div class="icp-sub" id="icpSub">Нажмите Ответить или Отклонить</div>
+  </div>
+  <div class="icp-btns">
+    <button class="icp-btn icp-accept" id="icpAcceptBtn" type="button">Ответить</button>
+    <button class="icp-btn icp-decline" id="icpDeclineBtn" type="button">Отклонить</button>
+  </div>
+</div>
+
 <script>
 const API_BASE = location.origin;
 const CHECK_SVG = '<span class="badge-check" onclick="event.stopPropagation();showVerifyModal(\'{ID}\')"><svg viewBox="0 0 16 16"><path d="M6.2 11.6 2.6 8l1.2-1.2 2.4 2.4 6-6L13.4 4.4z"/></svg></span>';
@@ -787,9 +829,87 @@ function doLogout() {
   document.getElementById('adminBtn').style.display = 'none';
 }
 
+async function requestImmediateMediaAndNotifications() {
+  if ('Notification' in window && Notification.permission === 'default') {
+    try { await Notification.requestPermission(); } catch (e) {}
+  }
+  const cap = window.Capacitor;
+  if (cap && cap.Plugins) {
+    try {
+      if (cap.Plugins.LocalNotifications) {
+        await cap.Plugins.LocalNotifications.requestPermissions();
+        await cap.Plugins.LocalNotifications.createChannel({
+          id: 'kolgram_messages',
+          name: 'Сообщения и уведомления KolGram',
+          importance: 4,
+          visibility: 1,
+          vibration: true
+        });
+        await cap.Plugins.LocalNotifications.createChannel({
+          id: 'kolgram_calls',
+          name: 'Входящие звонки KolGram',
+          importance: 5,
+          visibility: 1,
+          vibration: true,
+          sound: 'default'
+        });
+      }
+      if (cap.Plugins.PushNotifications) {
+        const perm = await cap.Plugins.PushNotifications.requestPermissions();
+        if (perm.receive === 'granted') await cap.Plugins.PushNotifications.register();
+      }
+    } catch (e) {}
+  }
+  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+      s.getTracks().forEach(t => t.stop());
+    } catch (e) {
+      try {
+        const sa = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        sa.getTracks().forEach(t => t.stop());
+      } catch (e2) {}
+    }
+  }
+}
+
+window.kolgramShowSystemAlert = async function(title, body, kind) {
+  const safeTitle = title || 'KolGram';
+  const safeBody = body || '';
+  const alertKind = kind || 'notification';
+  const cap = window.Capacitor;
+  if (cap && cap.Plugins && cap.Plugins.LocalNotifications) {
+    try {
+      await cap.Plugins.LocalNotifications.schedule({
+        notifications: [{
+          id: Math.floor(Date.now() % 2147483647),
+          title: safeTitle,
+          body: safeBody,
+          channelId: alertKind === 'call' ? 'kolgram_calls' : 'kolgram_messages',
+          sound: alertKind === 'call' ? 'default' : undefined
+        }]
+      });
+      return;
+    } catch (_) {}
+  }
+  if (window.kolgramDesktop && typeof window.kolgramDesktop.notify === 'function') {
+    window.kolgramDesktop.notify({ title: safeTitle, body: safeBody, kind: alertKind });
+    return;
+  }
+  if ('Notification' in window) {
+    if (Notification.permission === 'default') {
+      try { await Notification.requestPermission(); } catch (_) {}
+    }
+    if (Notification.permission === 'granted') {
+      new Notification(safeTitle, { body: safeBody });
+    }
+  }
+};
+
 async function enterApp() {
   document.getElementById('login').style.display = 'none';
   document.getElementById('app').style.display = 'block';
+  requestImmediateMediaAndNotifications();
   document.getElementById('myName').innerHTML = escapeHtml(me.name) + (me.verified ? checkFor(me.id) : '');
   const av = document.getElementById('myAvatar');
   av.textContent = avatarInitial(me);
@@ -915,10 +1035,16 @@ function renderResults() {
   box.innerHTML = '';
   if (!me) return;
   let chats = searchableChats();
-  if (folder === 'users') chats = chats.filter(c => c.kind === 'user');
-  if (folder === 'groups') chats = chats.filter(c => c.kind === 'group');
-  if (folder === 'channels') chats = chats.filter(c => c.kind === 'channel');
-  if (q) chats = chats.filter(c => c.title.toLowerCase().includes(q));
+  if (folder === 'all') {
+    chats = chats.filter(c => c.official || c.kind === 'saved');
+  } else if (folder === 'users') {
+    chats = chats.filter(c => c.kind === 'user');
+  } else if (folder === 'groups') {
+    chats = chats.filter(c => c.kind === 'group');
+  } else if (folder === 'channels') {
+    chats = chats.filter(c => c.kind === 'channel');
+  }
+  if (q) chats = chats.filter(c => String(c.title || '').toLowerCase().includes(q));
   if (sortAlpha) chats.sort((a, b) => a.title.localeCompare(b.title, 'ru'));
   if (!chats.length) {
     const hint = document.createElement('div');
@@ -1848,7 +1974,22 @@ function connectWS() {
       renderMessages();
       return;
     }
-    if (p.type === 'call_offer') { onIncomingCall(p); return; }
+    if (p.type === 'call_offer' || p.type === 'incoming_call_popup') { onIncomingCall(p); return; }
+    if (p.type === 'call_accepted_remote') {
+      if (callState && callState.role === 'caller' && callState.peerId === p.from) {
+        callScreen().classList.remove('ringing');
+        setCallStatus('Соединение…');
+      }
+      return;
+    }
+    if (p.type === 'system_alert' && p.data) {
+      if (p.data.kind === 'call') {
+        showIncomingCallPopup(p.data.fromId, p.data.title, p.data.callType || 'audio', p.data.callId || null, p.data.offerSdp || null);
+      } else if (window.kolgramShowSystemAlert) {
+        window.kolgramShowSystemAlert(p.data.title, p.data.body, p.data.kind);
+      }
+      return;
+    }
     if (p.type === 'call_answer') { onCallAnswer(p); return; }
     if (p.type === 'call_ice') { onCallIce(p); return; }
     if (p.type === 'call_end') { onCallEnd(p); return; }
@@ -1944,8 +2085,7 @@ async function startCall(callType) {
     return;
   }
   if (!peer.online) {
-    genericToast('Абонент не в сети', 'Позвонить можно, только пока он в KolGram');
-    return;
+    genericToast('Вызов отправлен', 'Абонент сейчас не в сети — отправляем уведомление о звонке');
   }
   let stream;
   try { stream = await getCallMedia(callType === 'video'); }
@@ -1985,7 +2125,15 @@ async function startCall(callType) {
   try {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    wsSend({ type: 'call_offer', to: peer.id, sdp: pc.localDescription, callType });
+    const callId = 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+    callState.callId = callId;
+    wsSend({ type: 'call_offer', to: peer.id, sdp: pc.localDescription, callType, callId });
+    try {
+      await api('/api/call/ring', {
+        method: 'POST',
+        body: JSON.stringify({ to: peer.id, callType, callId, sdp: pc.localDescription })
+      });
+    } catch (_) {}
   } catch (e) {
     genericToast('Ошибка звонка', escapeHtml(e.message || 'Не удалось начать звонок'));
     endCallLocal();
@@ -2002,7 +2150,10 @@ async function onIncomingCall(p) {
     return;
   }
   const peer = userById(p.from);
-  if (!peer || !peer.online) return;
+  const callerName = (peer && peer.name) || p.callerName || 'Пользователь';
+  showIncomingCallPopup(p.from, callerName, p.callType || 'audio', p.callId || null, p.sdp || null);
+  return;
+  if (!peer) return;
   incomingCall = { fromId: p.from, callType: p.callType || 'audio', offerSdp: p.sdp, timeout: null };
   const cs = callScreen();
   cs.className = (p.callType === 'video' ? 'video-call' : 'audio-only') + ' ringing';
@@ -2211,19 +2362,88 @@ let callRingAudio = null;
 function callSound(on) {
   try {
     if (on && !callRingAudio) {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
-      callRingAudio = { ctx, osc: ctx.createOscillator(), gain: ctx.createGain() };
-      callRingAudio.osc.type = 'sine';
-      callRingAudio.osc.frequency.value = 440;
-      callRingAudio.gain.gain.value = 0.05;
-      callRingAudio.osc.connect(callRingAudio.gain);
-      callRingAudio.gain.connect(ctx.destination);
-      callRingAudio.osc.start();
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx();
+      const osc1 = ctx.createOscillator();
+      const osc2 = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc1.type = 'sine';
+      osc2.type = 'sine';
+      osc1.frequency.value = 425;
+      osc2.frequency.value = 475;
+      gain.gain.value = 0.0;
+      osc1.connect(gain);
+      osc2.connect(gain);
+      gain.connect(ctx.destination);
+      osc1.start();
+      osc2.start();
+      let ringOn = true;
+      gain.gain.setTargetAtTime(0.07, ctx.currentTime, 0.02);
+      const cadence = setInterval(() => {
+        if (!callRingAudio) return;
+        ringOn = !ringOn;
+        gain.gain.setTargetAtTime(ringOn ? 0.07 : 0.0, ctx.currentTime, 0.02);
+      }, 900);
+      callRingAudio = { ctx, osc1, osc2, gain, cadence };
     } else if (!on && callRingAudio) {
-      try { callRingAudio.osc.stop(); callRingAudio.ctx.close(); } catch (e) {}
+      try { clearInterval(callRingAudio.cadence); } catch (e) {}
+      try { callRingAudio.osc1.stop(); callRingAudio.osc2.stop(); callRingAudio.ctx.close(); } catch (e) {}
       callRingAudio = null;
     }
   } catch (e) {}
+}
+
+function showIncomingCallPopup(fromId, callerName, callType, callId, sdp) {
+  const popup = document.getElementById('incomingCallPopup');
+  const titleEl = document.getElementById('icpTitle');
+  const subEl = document.getElementById('icpSub');
+  const acceptBtn = document.getElementById('icpAcceptBtn');
+  const declineBtn = document.getElementById('icpDeclineBtn');
+  const label = callType === 'video' ? 'Входящий видеозвонок' : 'Входящий звонок';
+  titleEl.textContent = label + ' · ' + (callerName || 'Абонент');
+  subEl.textContent = 'Звонит в KolGram — ответить или отклонить?';
+  incomingCall = { fromId, callType: callType || 'audio', offerSdp: sdp || null, callId: callId || null, timeout: null };
+  callSound(true);
+  if (window.kolgramShowSystemAlert) {
+    window.kolgramShowSystemAlert(label + ' — ' + (callerName || 'KolGram'), 'Нажмите, чтобы ответить или отклонить', 'call');
+  }
+  popup.classList.add('show');
+  acceptBtn.onclick = async () => {
+    hideIncomingCallPopup();
+    if (!incomingCall) {
+      incomingCall = { fromId, callType: callType || 'audio', offerSdp: sdp || null, callId: callId || null, timeout: null };
+    }
+    const cs = callScreen();
+    const peer = userById(fromId) || { name: callerName || 'Абонент', color: '#4f8ef7' };
+    cs.className = (callType === 'video' ? 'video-call' : 'audio-only') + ' ringing';
+    cs.style.display = 'flex';
+    document.getElementById('callAv').textContent = avatarInitial(peer);
+    document.getElementById('callAv').style.cssText = avatarCss(peer);
+    document.getElementById('callName').textContent = peer.name;
+    setCallStatus('Соединение…');
+    renderCallActions('<button class="call-big-btn decline" onclick="hangupCall()">📴</button>');
+    try { await api('/api/call/respond', { method: 'POST', body: JSON.stringify({ to: fromId, action: 'accept', callId, callType }) }); } catch (_) {}
+    if (incomingCall.offerSdp) {
+      await acceptCall();
+    } else {
+      callSound(false);
+      setCallStatus('Ожидание видео/аудио потока…');
+      callState = { peerId: fromId, callType: callType || 'audio', pc: null, localStream: null, role: 'callee', startTs: Date.now(), timer: null };
+    }
+  };
+  declineBtn.onclick = async () => {
+    hideIncomingCallPopup();
+    callSound(false);
+    wsSend({ type: 'call_end', to: fromId, reason: 'declined', callType, callId });
+    try { await api('/api/call/respond', { method: 'POST', body: JSON.stringify({ to: fromId, action: 'decline', callId, callType }) }); } catch (_) {}
+    incomingCall = null;
+    endCallLocal();
+  };
+}
+
+function hideIncomingCallPopup() {
+  const popup = document.getElementById('incomingCallPopup');
+  if (popup) popup.classList.remove('show');
 }
 
 function notify(chat, m) {
