@@ -1035,7 +1035,9 @@ function renderResults() {
   box.innerHTML = '';
   if (!me) return;
   let chats = searchableChats();
-  if (folder === 'all') {
+  if (q) {
+    chats = chats.filter(c => String(c.title || '').toLowerCase().includes(q));
+  } else if (folder === 'all') {
     chats = chats.filter(c => c.official || c.kind === 'saved');
   } else if (folder === 'users') {
     chats = chats.filter(c => c.kind === 'user');
@@ -1044,7 +1046,6 @@ function renderResults() {
   } else if (folder === 'channels') {
     chats = chats.filter(c => c.kind === 'channel');
   }
-  if (q) chats = chats.filter(c => String(c.title || '').toLowerCase().includes(q));
   if (sortAlpha) chats.sort((a, b) => a.title.localeCompare(b.title, 'ru'));
   if (!chats.length) {
     const hint = document.createElement('div');
