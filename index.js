@@ -25,6 +25,8 @@ function save(name, data) {
 }
 let users = load('users.json', []);
 let messages = load('messages.json', {});
+let notificationsStore = load('notifications.json', {});
+let pushDevicesStore = load('push_devices.json', {});
 let groups = load('groups.json', []);
 let channels = load('channels.json', []);
 let tokens = load('tokens.json', {});
@@ -32,6 +34,8 @@ let tokens = load('tokens.json', {});
 function saveAll() {
   save('users.json', users);
   save('messages.json', messages);
+  save('notifications.json', notificationsStore);
+  save('push_devices.json', pushDevicesStore);
   save('groups.json', groups);
   save('channels.json', channels);
   save('tokens.json', tokens);
@@ -281,7 +285,16 @@ app.post('/api/send', auth, (req, res) => {
 
   participantsOf(key, me.id)
     .filter(id => id !== me.id)
-    .forEach(id => sendTo(id, { type: 'new_message', data: msg }));
+    .forEach(id => {
+      sendTo(id, { type: 'new_message', data: msg });
+      recordAndNotify(id, {
+        kind: 'message',
+        title: me.name || me.username || 'Новое сообщение',
+        body: text || (media ? (media.type === 'video' ? 'Видеофайл' : media.type === 'audio' ? 'Голосовое/аудио' : 'Вложение') : 'Сообщение'),
+        fromId: me.id,
+        chat: key
+      });
+    });
   res.json({ msg });
 });
 
@@ -575,6 +588,30 @@ function sendTo(userId, obj) {
   const str = JSON.stringify(obj);
   set.forEach(ws => { if (ws.readyState === 1) ws.send(str); });
 }
+
+function recordAndNotify(recipientId, notif) {
+  if (!recipientId) return;
+  if (!notificationsStore[recipientId]) notificationsStore[recipientId] = [];
+  const item = {
+    id: notif.id || newId(),
+    kind: notif.kind || 'notification', // 'message' | 'call' | 'notification'
+    title: notif.title || 'KolGram',
+    body: notif.body || '',
+    fromId: notif.fromId || null,
+    chat: notif.chat || null,
+    callType: notif.callType || null,
+    created_at: Date.now(),
+    delivered: false,
+    read: false
+  };
+  notificationsStore[recipientId].push(item);
+  if (notificationsStore[recipientId].length > 200) {
+    notificationsStore[recipientId] = notificationsStore[recipientId].slice(-200);
+  }
+  sendTo(recipientId, { type: 'system_alert', data: item });
+  saveAll();
+  return item;
+}
 function broadcast(obj) {
   const str = JSON.stringify(obj);
   wss.clients.forEach(ws => { if (ws.readyState === 1 && ws.userId) ws.send(str); });
@@ -629,6 +666,20 @@ wss.on('connection', (ws) => {
       if (p.callType) out.callType = p.callType;
       if (p.duration != null) out.duration = p.duration;
       sendTo(target.id, out);
+      if (p.type === 'call_offer') {
+        const caller = findUser(ws.userId);
+        const callerName = (caller && (caller.name || caller.username)) || 'Пользователь';
+        const callLabel = p.callType === 'video' ? 'Входящий видеозвонок' : 'Входящий звонок';
+        recordAndNotify(target.id, {
+          kind: 'call',
+          title: `${callLabel} — ${callerName}`,
+          body: `Нажмите, чтобы ответить в KolGram`,
+          fromId: ws.userId,
+          callType: p.callType || 'audio',
+          offerSdp: p.sdp || null,
+          callId: p.callId || newId()
+        });
+      }
       if (p.type === 'call_end') {
         const meId = ws.userId;
         const key = privateKey(meId, target.id);
@@ -695,6 +746,106 @@ function fmtDur(ms) {
   if (!admin.admin) admin.admin = true;
   saveAll();
 })();
+
+app.post('/api/push/register', auth, (req, res) => {
+  const platform = String(req.body.platform || 'web');
+  const token = String(req.body.token || '').trim();
+  if (!token) return res.status(400).json({ error: 'Токен устройства обязателен' });
+  if (!pushDevicesStore[req.user.id]) pushDevicesStore[req.user.id] = [];
+  const exists = pushDevicesStore[req.user.id].find(d => d.token === token);
+  if (!exists) {
+    pushDevicesStore[req.user.id].push({ platform, token, updated_at: Date.now() });
+  } else {
+    exists.platform = platform;
+    exists.updated_at = Date.now();
+  }
+  saveAll();
+  res.json({ ok: true });
+});
+
+app.post('/api/notify/send', auth, (req, res) => {
+  const to = String(req.body.to || '').trim();
+  const title = String(req.body.title || 'Уведомление KolGram').slice(0, 120);
+  const body = String(req.body.body || '').slice(0, 500);
+  const kind = String(req.body.kind || 'notification');
+  if (!to || !body) return res.status(400).json({ error: 'Укажите получателя и текст уведомления' });
+  const peer = findUser(to);
+  if (!peer) return res.status(404).json({ error: 'Получатель не найден' });
+  const item = recordAndNotify(peer.id, {
+    kind,
+    title: `${title} (${req.user.name || req.user.username})`,
+    body,
+    fromId: req.user.id
+  });
+  res.json({ ok: true, notification: item });
+});
+
+app.get('/api/notifications/pending', auth, (req, res) => {
+  const list = notificationsStore[req.user.id] || [];
+  const pending = list.filter(n => !n.delivered);
+  res.json({ notifications: pending });
+});
+
+app.post('/api/notifications/ack', auth, (req, res) => {
+  const ids = Array.isArray(req.body.ids) ? req.body.ids : [];
+  const list = notificationsStore[req.user.id] || [];
+  for (const n of list) {
+    if (!ids.length || ids.includes(n.id)) {
+      n.delivered = true;
+      n.read = true;
+    }
+  }
+  saveAll();
+  res.json({ ok: true });
+});
+
+app.post('/api/call/ring', auth, (req, res) => {
+  const to = String(req.body.to || '').trim();
+  const callType = req.body.callType === 'video' ? 'video' : 'audio';
+  const callId = String(req.body.callId || newId());
+  const sdp = req.body.sdp || null;
+  const peer = findUser(to);
+  if (!peer) return res.status(404).json({ error: 'Пользователь не найден' });
+  const callerName = req.user.name || req.user.username || 'Пользователь';
+  const callLabel = callType === 'video' ? 'Входящий видеозвонок' : 'Входящий звонок';
+  const item = recordAndNotify(peer.id, {
+    id: 'call_' + callId,
+    kind: 'call',
+    title: `${callLabel} — ${callerName}`,
+    body: 'Входящий вызов в KolGram',
+    fromId: req.user.id,
+    callType,
+    callId,
+    offerSdp: sdp
+  });
+  sendTo(peer.id, {
+    type: 'incoming_call_popup',
+    from: req.user.id,
+    callerName,
+    callType,
+    callId,
+    sdp
+  });
+  res.json({ ok: true, callId, notification: item });
+});
+
+app.post('/api/call/respond', auth, (req, res) => {
+  const to = String(req.body.to || '').trim();
+  const action = String(req.body.action || 'decline'); // 'accept' | 'decline'
+  const callId = String(req.body.callId || '');
+  const callType = req.body.callType === 'video' ? 'video' : 'audio';
+  const peer = findUser(to);
+  if (peer) {
+    sendTo(peer.id, {
+      type: action === 'accept' ? 'call_accepted_remote' : 'call_end',
+      from: req.user.id,
+      callId,
+      callType,
+      reason: action === 'accept' ? 'accepted' : 'declined'
+    });
+  }
+  res.json({ ok: true });
+});
 
 server.listen(PORT, () => {
   console.log('KolGram server работает на порту ' + PORT);
